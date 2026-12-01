@@ -11,14 +11,16 @@ use axum::response::{IntoResponse, Response};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    PingRequest, ServerCapabilities, ServerConfig, ServerRequest, Tool, ToolAnnotations,
 };
 use rmcp::service::{NotificationContext, Peer, RequestContext};
+use rmcp::transport::common::http_header::HEADER_SESSION_ID;
+use rmcp::transport::streamable_http_server::session::SessionManager;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::json;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use crate::hub_server::HubState;
 use crate::hub_server::catalog::{Catalog, Catalogs, normalise_url};
@@ -26,24 +28,32 @@ use crate::hub_server::hosts::CallError;
 use crate::known_servers::{KNOWN_SERVERS_HEADER, KnownServer};
 
 const LIST_MACHINES: &str = "list_machines";
+/// How long an agent has to answer a ping before its session is closed.
+const PING_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn service(state: &HubState) -> StreamableHttpService<Session, LocalSessionManager> {
     let state = state.clone();
     let catalogs = Catalogs::new(&state.hosts);
     let mut sessions = LocalSessionManager::default();
-    // An agent can sit idle for hours and must still hear about tool changes, so a session only
-    // ends when the agent closes it.
+    // An agent can sit idle for hours and must still hear about tool changes, so idleness never
+    // ends a session. One whose agent stops answering pings is closed instead.
     sessions.session_config.keep_alive = None;
+    let sessions = Arc::new(sessions);
 
     StreamableHttpService::new(
-        move || {
-            Ok(Session {
-                state: state.clone(),
-                catalogs: catalogs.clone(),
-                known: OnceLock::new(),
-            })
+        {
+            let sessions = Arc::clone(&sessions);
+
+            move || {
+                Ok(Session {
+                    state: state.clone(),
+                    catalogs: catalogs.clone(),
+                    sessions: Arc::clone(&sessions),
+                    known: OnceLock::new(),
+                })
+            }
         },
-        Arc::new(sessions),
+        sessions,
         // Agents reach the hub by its Tailscale address or name, which the default list of
         // loopback hosts would turn away.
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
@@ -102,6 +112,7 @@ fn parse_known_servers(header: &HeaderValue) -> Result<Vec<KnownServer>, String>
 pub(super) struct Session {
     state: HubState,
     catalogs: Catalogs,
+    sessions: Arc<LocalSessionManager>,
     /// The servers the agent already has, set on initialize.
     known: OnceLock<Vec<KnownServer>>,
 }
@@ -202,12 +213,26 @@ impl ServerHandler for Session {
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         let catalogs = self.catalogs.clone();
         let known = self.known().to_vec();
+        let sessions = Arc::clone(&self.sessions);
+        // An agent that dies without closing its session never comes back for it.
+        let session_id = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| parts.headers.get(HEADER_SESSION_ID))
+            .and_then(|id| id.to_str().ok())
+            .map(Arc::<str>::from);
+        let notify = notify_tool_list_changes(context.peer, self.state.notify, move || {
+            visible_tools(&catalogs.current(), &known)
+        });
 
-        tokio::spawn(notify_tool_list_changes(
-            context.peer,
-            self.state.notify,
-            move || visible_tools(&catalogs.current(), &known),
-        ));
+        tokio::spawn(async move {
+            notify.await;
+
+            if let Some(id) = session_id {
+                // Already gone when the agent closed it itself.
+                let _ = sessions.close_session(&id).await;
+            }
+        });
     }
 
     async fn list_tools(
@@ -290,9 +315,9 @@ fn list_machines_tool() -> Tool {
 }
 
 /// Every `every`, tells the agent its tools changed if they differ from the ones it had when this
-/// was called or was last told about, until its session ends. Every list_changed lands in the
-/// agent's context, so changes are batched per window and a flap back to the previous tools within
-/// one never notifies.
+/// was called or was last told about, until its session ends or it stops answering pings. Every
+/// list_changed lands in the agent's context, so changes are batched per window and a flap back to
+/// the previous tools within one never notifies.
 fn notify_tool_list_changes(
     peer: Peer<RoleServer>,
     every: Duration,
@@ -306,7 +331,7 @@ fn notify_tool_list_changes(
         loop {
             ticks.tick().await;
 
-            if peer.is_transport_closed() {
+            if peer.is_transport_closed() || !answers_ping(&peer).await {
                 return;
             }
 
@@ -323,6 +348,12 @@ fn notify_tool_list_changes(
             }
         }
     }
+}
+
+async fn answers_ping(peer: &Peer<RoleServer>) -> bool {
+    let ping = peer.send_request(ServerRequest::PingRequest(PingRequest::default()));
+
+    matches!(timeout(PING_TIMEOUT, ping).await, Ok(Ok(_)))
 }
 
 #[cfg(test)]
@@ -391,6 +422,15 @@ mod tests {
         }
     }
 
+    /// An agent that is gone without having closed its session: it never answers.
+    struct Gone;
+
+    impl ClientHandler for Gone {
+        async fn ping(&self, _context: RequestContext<RoleClient>) -> Result<(), ErrorData> {
+            std::future::pending().await
+        }
+    }
+
     fn host(service: &str) -> Host {
         let (caller, _calls) = Caller::channel();
         let services = vec![RegisteredService {
@@ -433,5 +473,31 @@ mod tests {
 
         assert_eq!(sees_all.notifications(), 1);
         assert_eq!(has_aside.notifications(), 1);
+    }
+
+    /// Runs the notifier against `agent` until `after`, returning whether it has stopped.
+    async fn stopped_after(agent: impl ClientHandler, after: Duration) -> bool {
+        let (hub_side, agent_side) = tokio::io::duplex(64 * 1024);
+        let hub = tokio::spawn(Hub.serve(hub_side));
+        let _agent = agent.serve(agent_side).await.unwrap();
+        let hub = hub.await.unwrap().unwrap();
+        let notify = tokio::spawn(notify_tool_list_changes(
+            hub.peer().clone(),
+            WINDOW,
+            Vec::new,
+        ));
+
+        sleep(after).await;
+
+        notify.is_finished()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_once_the_agent_stops_answering_pings() {
+        let second = Duration::from_secs(1);
+
+        assert!(!stopped_after(Gone, WINDOW + PING_TIMEOUT - second).await);
+        assert!(stopped_after(Gone, WINDOW + PING_TIMEOUT + second).await);
+        assert!(!stopped_after((), WINDOW * 3 + PING_TIMEOUT).await);
     }
 }
